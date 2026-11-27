@@ -1,0 +1,1 @@
+"""Sinh dữ liệu Knapsack và ví dụ 5 vật get_example_5(). Phụ trách: Vũ."""

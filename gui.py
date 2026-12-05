@@ -1,6 +1,7 @@
 import queue
 import threading
 import time
+import traceback
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -8,100 +9,43 @@ import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
-# ---------------------------------------------------------------------------
-# CẤU HÌNH
-# ---------------------------------------------------------------------------
-USE_FAKE = True  # True: dùng kết quả giả; False: gọi run_ga / run_woa thật
+from ga import run_ga
+from generator import (CAPACITY_LOOSE, CAPACITY_TIGHT, generate_instance,
+                       get_example_5)
+from visualize import GA_COLOR, WOA_COLOR, plot_convergence
+from woa import run_woa
 
+try:  # baseline.py là của TV3; chưa có thì giao diện vẫn chạy, chỉ thiếu mốc đối chiếu
+    from baseline import solve_dp, solve_greedy
+except ImportError:
+    solve_dp = solve_greedy = None
+
+# ---------------------------------------------------------------------------
+# HẰNG SỐ
+# ---------------------------------------------------------------------------
 SOURCES = ["Ví dụ 5 vật", "Sinh ngẫu nhiên", "Nhập tay"]
-DATA_KINDS = ["Uncorrelated", "Weakly correlated", "Strongly correlated", "Subset-sum"]
-RATIOS = ["25%", "50%", "75%"]
+# Tên hiển thị -> tên kiểu dữ liệu của generator.INSTANCE_TYPES
+KIND_LABELS = {
+    "Uncorrelated": "uncorrelated",
+    "Weakly correlated": "weakly_correlated",
+    "Strongly correlated": "strongly_correlated",
+    "Subset-sum": "subset_sum",
+}
+RATIO_LABELS = {
+    "25% (chặt)": CAPACITY_TIGHT,
+    "50%": 0.5,
+    "75% (rộng)": CAPACITY_LOOSE,
+}
 ALGO_CHOICES = ["GA", "WOA", "So sánh GA và WOA"]
+MAX_N = 5000
+
+GREEDY_KEY = "Greedy (mốc)"
+DP_KEY = "DP (tối ưu)"
+DP_LIMIT = 20_000_000  # bỏ qua DP nếu n * W vượt ngưỡng này, tránh chờ quá lâu
 
 
 # ---------------------------------------------------------------------------
-# DỮ LIỆU (TẠM THỜI: khi generator.py của TV3 xong thì thay bằng hàm của TV3)
-# ---------------------------------------------------------------------------
-def example_5():
-    """Ví dụ 5 vật dùng xuyên suốt báo cáo. Nghiệm tối ưu = 220."""
-    values = [60, 100, 120, 45, 50]
-    weights = [10, 20, 30, 15, 25]
-    return values, weights, 50
-
-
-def generate_data(n, kind, cap_ratio, seed, r=100):
-    """Sinh dữ liệu theo các kiểu thường dùng trong nghiên cứu Knapsack."""
-    rng = np.random.default_rng(seed)
-    w = rng.integers(1, r + 1, n)
-    if kind == "Uncorrelated":
-        v = rng.integers(1, r + 1, n)
-    elif kind == "Weakly correlated":
-        v = np.maximum(1, w + rng.integers(-(r // 10), r // 10 + 1, n))
-    elif kind == "Strongly correlated":
-        v = w + r // 10
-    elif kind == "Subset-sum":
-        v = w.copy()
-    else:
-        raise ValueError(f"Kiểu dữ liệu không hợp lệ: {kind}")
-    capacity = max(1, int(cap_ratio * int(w.sum())))
-    return [int(i) for i in v], [int(i) for i in w], capacity
-
-
-# ---------------------------------------------------------------------------
-# THUẬT TOÁN: HÀM GIẢ VÀ HÀM THẬT
-# ---------------------------------------------------------------------------
-def _fake_run(values, weights, capacity, max_iter, seed, speed):
-    """Tạo nghiệm khả thi (greedy) và đường hội tụ giả không giảm."""
-    rng = np.random.default_rng(seed)
-    v = np.asarray(values)
-    w = np.asarray(weights)
-    x = np.zeros(len(v), dtype=int)
-    total_w = 0
-    for i in np.argsort(-v / w):
-        if total_w + w[i] <= capacity:
-            x[i] = 1
-            total_w += w[i]
-    best_value = int(v @ x)
-
-    start = best_value * rng.uniform(0.6, 0.75)
-    t = np.arange(max_iter)
-    curve = start + (best_value - start) * (1 - np.exp(-speed * t / max_iter))
-    curve = curve + rng.normal(0, best_value * 0.01, max_iter)
-    history = np.maximum.accumulate(np.round(curve)).astype(int)
-    history = np.minimum(history, best_value)
-    history[-1] = best_value
-    return x, best_value, history.tolist()
-
-
-def fake_run_ga(values, weights, capacity, p):
-    return _fake_run(values, weights, capacity, p["max_iter"], p["seed"], speed=4)
-
-
-def fake_run_woa(values, weights, capacity, p):
-    return _fake_run(values, weights, capacity, p["max_iter"], p["seed"], speed=6)
-
-
-def load_algorithms():
-    """Trả về dict {tên: hàm(values, weights, capacity, params)}."""
-    if USE_FAKE:
-        return {"GA": fake_run_ga, "WOA": fake_run_woa}
-
-    from ga import run_ga
-    from woa import run_woa
-
-    def ga(values, weights, capacity, p):
-        return run_ga(values, weights, capacity, pop_size=p["pop_size"],
-                      max_iter=p["max_iter"], pc=p["pc"], pm=p["pm"], seed=p["seed"])
-
-    def woa(values, weights, capacity, p):
-        return run_woa(values, weights, capacity, pop_size=p["pop_size"],
-                       max_iter=p["max_iter"], b=p["b"], seed=p["seed"])
-
-    return {"GA": ga, "WOA": woa}
-
-
-# ---------------------------------------------------------------------------
-# HÀM TIỆN ÍCH
+# HÀM TIỆN ÍCH ĐỌC GIÁ TRỊ NHẬP
 # ---------------------------------------------------------------------------
 def to_int(text, name):
     try:
@@ -124,6 +68,165 @@ def parse_int_list(text, name):
     return [to_int(s, name) for s in items]
 
 
+# ---------------------------------------------------------------------------
+# HÀM THUẦN: DỮ LIỆU, THAM SỐ, CHẠY THUẬT TOÁN
+# ---------------------------------------------------------------------------
+def build_data(source, raw):
+    """Tạo (values, weights, capacity) từ nguồn dữ liệu đã chọn.
+
+    raw là dict các chuỗi nhập: n, kind, ratio, data_seed, values, weights, capacity.
+    Ném ValueError (thông báo tiếng Việt) nếu dữ liệu không hợp lệ.
+    """
+    if source == SOURCES[0]:
+        values, weights, capacity = get_example_5()
+    elif source == SOURCES[1]:
+        n = to_int(raw["n"], "Số vật n")
+        if not 1 <= n <= MAX_N:
+            raise ValueError(f"Số vật n phải nằm trong khoảng 1 đến {MAX_N}.")
+        seed_text = raw["data_seed"].strip()
+        seed = to_int(seed_text, "Seed dữ liệu") if seed_text else None
+        values, weights, capacity = generate_instance(
+            n, KIND_LABELS[raw["kind"]], capacity_ratio=RATIO_LABELS[raw["ratio"]],
+            seed=seed)
+    else:
+        values = parse_int_list(raw["values"], "Giá trị v")
+        weights = parse_int_list(raw["weights"], "Trọng lượng w")
+        capacity = to_int(raw["capacity"], "Sức chứa W")
+        if len(values) != len(weights):
+            raise ValueError("Số lượng giá trị và số lượng trọng lượng phải bằng nhau.")
+        if min(values) <= 0 or min(weights) <= 0 or capacity <= 0:
+            raise ValueError("Giá trị, trọng lượng và sức chứa phải là số nguyên dương.")
+    return ([int(v) for v in values], [int(w) for w in weights], int(capacity))
+
+
+def read_params(raw):
+    """Đọc và kiểm tra tham số thuật toán. Ném ValueError nếu sai."""
+    seed_text = raw["seed"].strip()
+    p = {
+        "pop_size": to_int(raw["pop_size"], "Kích thước quần thể"),
+        "max_iter": to_int(raw["max_iter"], "Số vòng lặp"),
+        "seed": to_int(seed_text, "Seed") if seed_text else None,
+        "pc": to_float(raw["pc"], "pc"),
+        "pm": to_float(raw["pm"], "pm"),
+        "b": to_float(raw["b"], "b"),
+    }
+    if p["pop_size"] < 2:
+        raise ValueError("Kích thước quần thể phải từ 2 trở lên.")
+    if p["max_iter"] < 1:
+        raise ValueError("Số vòng lặp phải từ 1 trở lên.")
+    if not 0 <= p["pc"] <= 1:
+        raise ValueError("pc phải nằm trong khoảng [0, 1].")
+    if not 0 <= p["pm"] <= 1:
+        raise ValueError("pm phải nằm trong khoảng [0, 1].")
+    if not 0 <= p["b"] <= 100:
+        raise ValueError("b phải nằm trong khoảng [0, 100].")
+    return p
+
+
+def call_algorithm(name, values, weights, capacity, p):
+    """Gọi đúng hàm theo chữ ký đã thống nhất của nhóm."""
+    if name == "GA":
+        return run_ga(values, weights, capacity, pop_size=p["pop_size"],
+                      max_iter=p["max_iter"], pc=p["pc"], pm=p["pm"], seed=p["seed"])
+    if name == "WOA":
+        return run_woa(values, weights, capacity, pop_size=p["pop_size"],
+                       max_iter=p["max_iter"], b=p["b"], seed=p["seed"])
+    raise ValueError(f"Thuật toán không tồn tại: {name}")
+
+
+def compute_reference(values, weights, capacity):
+    """Tính nghiệm đối chiếu bằng Greedy và DP (nếu baseline.py có sẵn).
+
+    Trả về (reference, notes): reference là dict {tên: {"x", "value", "time"}},
+    notes là các ghi chú (lý do bỏ qua, lỗi...). Lỗi ở đây không làm hỏng kết
+    quả của GA và WOA.
+    """
+    reference, notes = {}, []
+    if solve_greedy is None or solve_dp is None:
+        return reference, ["Chưa có baseline.py (solve_greedy, solve_dp), bỏ qua mốc đối chiếu."]
+
+    try:
+        start = time.perf_counter()
+        x, value = solve_greedy(values, weights, capacity)
+        reference[GREEDY_KEY] = {"x": np.asarray(x), "value": int(value),
+                                 "time": time.perf_counter() - start}
+    except Exception as err:  # noqa: BLE001 - hiển thị lên giao diện
+        notes.append(f"Không chạy được Greedy: {err}")
+
+    if len(values) * capacity > DP_LIMIT:
+        notes.append(f"Bỏ qua DP vì n×W = {len(values) * capacity:,} vượt ngưỡng "
+                     f"{DP_LIMIT:,} (chạy quá lâu).")
+    else:
+        try:
+            start = time.perf_counter()
+            _, value = solve_dp(values, weights, capacity, return_solution=False)
+            reference[DP_KEY] = {"x": None, "value": int(value),
+                                 "time": time.perf_counter() - start}
+        except Exception as err:  # noqa: BLE001
+            notes.append(f"Không chạy được DP: {err}")
+    return reference, notes
+
+
+def run_experiment(names, data, params, with_reference=True):
+    """Chạy các thuật toán trong `names` rồi (tùy chọn) tính mốc đối chiếu.
+
+    Hàm này KHÔNG đụng tới Tkinter nên chạy được trong luồng riêng.
+    Trả về (results, reference, notes).
+    """
+    values = np.asarray(data[0], dtype=np.int64)
+    weights = np.asarray(data[1], dtype=np.int64)
+    capacity = int(data[2])
+
+    results = {}
+    for name in names:
+        start = time.perf_counter()
+        x, value, history = call_algorithm(name, values, weights, capacity, params)
+        results[name] = {"x": np.asarray(x), "value": int(value),
+                         "history": [int(h) for h in history],
+                         "time": time.perf_counter() - start}
+
+    reference, notes = {}, []
+    if with_reference:
+        reference, notes = compute_reference(values, weights, capacity)
+    return results, reference, notes
+
+
+def build_rows(results, reference, weights, capacity):
+    """Tạo các dòng của bảng kết quả:
+    (tên, giá trị, trọng lượng, số vật, thời gian, gap %, khả thi)."""
+    weights = np.asarray(weights, dtype=np.int64)
+    optimum = reference.get(DP_KEY, {}).get("value")
+
+    def make_row(name, res):
+        gap = "-"
+        if optimum:
+            gap = f"{(optimum - res['value']) / optimum * 100:.2f}"
+        x = res.get("x")
+        if x is None:
+            total_w, count, ok = "-", "-", "-"
+        else:
+            x = np.asarray(x).astype(int)
+            w = int(weights @ x)
+            total_w, count = w, int(x.sum())
+            ok = "Có" if w <= capacity else "KHÔNG"
+        return (name, res["value"], total_w, count, f"{res['time']:.4f}", gap, ok)
+
+    rows = [make_row(name, res) for name, res in results.items()]
+    rows += [make_row(name, res) for name, res in reference.items()]
+    return rows
+
+
+def format_chosen(x, limit=40):
+    chosen = [int(i) + 1 for i in np.flatnonzero(np.asarray(x))]
+    text = ", ".join(map(str, chosen[:limit]))
+    if len(chosen) > limit:
+        text += f", ... (tổng cộng {len(chosen)} vật)"
+    return text or "(không chọn vật nào)"
+
+
+# ---------------------------------------------------------------------------
+# HÀM GIÚP DỰNG GIAO DIỆN
+# ---------------------------------------------------------------------------
 def add_labeled(parent, row, text, widget):
     ttk.Label(parent, text=text).grid(row=row, column=0, sticky="w", pady=2, padx=(0, 6))
     widget.grid(row=row, column=1, sticky="ew", pady=2)
@@ -147,28 +250,20 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Knapsack 0/1 - GA và WOA")
-        self.geometry("1200x740")
-        self.minsize(1000, 660)
+        self.geometry("1240x760")
+        self.minsize(1040, 680)
 
-        self.algorithms = load_algorithms()
         self.result_queue = queue.Queue()
         self.running = False
-        self.values, self.weights, self.capacity = example_5()
+        self.values, self.weights, self.capacity = build_data(SOURCES[0], {})
 
         self._build_ui()
         self._refresh_data_view()
         self._on_source_change()
-        self._draw_plot({})
+        self._draw_plot({}, {})
 
     # ---------------- bố cục chung ----------------
     def _build_ui(self):
-        if USE_FAKE:
-            tk.Label(
-                self, anchor="w", padx=8, pady=4, bg="#fff3cd", fg="#7a5b00",
-                text="CHẾ ĐỘ THỬ: đang dùng KẾT QUẢ GIẢ. "
-                     "Đặt USE_FAKE = False trong gui.py khi ga.py và woa.py đã xong.",
-            ).pack(fill="x")
-
         main = ttk.Frame(self, padding=8)
         main.pack(fill="both", expand=True)
         main.columnconfigure(1, weight=1)
@@ -199,18 +294,18 @@ class App(tk.Tk):
         add_labeled(top, 0, "Nguồn dữ liệu:", cb)
         cb.bind("<<ComboboxSelected>>", lambda _e: self._on_source_change())
 
-        # nhóm sinh ngẫu nhiên
+        # nhóm sinh ngẫu nhiên (generator.generate_instance)
         self.gen_frame = ttk.Frame(box)
         self.gen_frame.grid(row=1, column=0, sticky="ew", pady=(4, 0))
         self.n_var = tk.StringVar(value="20")
-        self.kind_var = tk.StringVar(value=DATA_KINDS[0])
-        self.ratio_var = tk.StringVar(value=RATIOS[1])
+        self.kind_var = tk.StringVar(value=list(KIND_LABELS)[0])
+        self.ratio_var = tk.StringVar(value="50%")
         self.dseed_var = tk.StringVar(value="1")
         add_labeled(self.gen_frame, 0, "Số vật n:", ttk.Entry(self.gen_frame, textvariable=self.n_var))
         add_labeled(self.gen_frame, 1, "Kiểu dữ liệu:", ttk.Combobox(
-            self.gen_frame, textvariable=self.kind_var, values=DATA_KINDS, state="readonly"))
+            self.gen_frame, textvariable=self.kind_var, values=list(KIND_LABELS), state="readonly"))
         add_labeled(self.gen_frame, 2, "Sức chứa / tổng TL:", ttk.Combobox(
-            self.gen_frame, textvariable=self.ratio_var, values=RATIOS, state="readonly"))
+            self.gen_frame, textvariable=self.ratio_var, values=list(RATIO_LABELS), state="readonly"))
         add_labeled(self.gen_frame, 3, "Seed dữ liệu:", ttk.Entry(self.gen_frame, textvariable=self.dseed_var))
 
         # nhóm nhập tay
@@ -225,8 +320,8 @@ class App(tk.Tk):
         ttk.Label(self.manual_frame, text="(các số cách nhau bởi dấu cách hoặc dấu phẩy)",
                   foreground="gray").grid(row=3, column=0, columnspan=2, sticky="w")
 
-        ttk.Button(box, text="Áp dụng dữ liệu", command=self._apply_data).grid(
-            row=3, column=0, sticky="ew", pady=(6, 2))
+        self.apply_btn = ttk.Button(box, text="Áp dụng dữ liệu", command=self._apply_data)
+        self.apply_btn.grid(row=3, column=0, sticky="ew", pady=(6, 2))
         self.info_var = tk.StringVar()
         ttk.Label(box, textvariable=self.info_var, foreground="#1a5276").grid(row=4, column=0, sticky="w")
 
@@ -237,6 +332,9 @@ class App(tk.Tk):
         self.algo_var = tk.StringVar(value=ALGO_CHOICES[2])
         add_labeled(box, 0, "Chọn:", ttk.Combobox(
             box, textvariable=self.algo_var, values=ALGO_CHOICES, state="readonly"))
+        self.ref_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(box, text="Đối chiếu với Greedy và DP (tối ưu)",
+                        variable=self.ref_var).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
     # ---------------- panel tham số ----------------
     def _build_param_panel(self, parent):
@@ -251,7 +349,7 @@ class App(tk.Tk):
 
         add_labeled(box, 0, "Kích thước quần thể:", ttk.Entry(box, textvariable=self.pop_var))
         add_labeled(box, 1, "Số vòng lặp:", ttk.Entry(box, textvariable=self.iter_var))
-        add_labeled(box, 2, "Seed (để trống = ngẫu nhiên):", ttk.Entry(box, textvariable=self.seed_var))
+        add_labeled(box, 2, "Seed (trống = ngẫu nhiên):", ttk.Entry(box, textvariable=self.seed_var))
         ttk.Separator(box).grid(row=3, column=0, columnspan=2, sticky="ew", pady=4)
         add_labeled(box, 4, "GA - xác suất lai ghép pc:", ttk.Entry(box, textvariable=self.pc_var))
         add_labeled(box, 5, "GA - xác suất đột biến pm:", ttk.Entry(box, textvariable=self.pm_var))
@@ -262,8 +360,11 @@ class App(tk.Tk):
     def _build_run_panel(self, parent):
         self.run_btn = ttk.Button(parent, text="CHẠY", command=self._on_run)
         self.run_btn.pack(fill="x", ipady=6)
+        self.progress = ttk.Progressbar(parent, mode="indeterminate")
+        self.progress.pack(fill="x", pady=(6, 0))
         self.status_var = tk.StringVar(value="Sẵn sàng.")
-        ttk.Label(parent, textvariable=self.status_var, foreground="gray").pack(anchor="w", pady=(4, 0))
+        ttk.Label(parent, textvariable=self.status_var, foreground="gray",
+                  wraplength=300, justify="left").pack(anchor="w", pady=(4, 0))
 
     # ---------------- vùng bên phải ----------------
     def _build_right_panel(self, parent):
@@ -294,21 +395,22 @@ class App(tk.Tk):
         tab_res.columnconfigure(0, weight=1)
         tab_res.rowconfigure(0, weight=3)
 
-        self.fig = Figure(figsize=(6, 3.4), dpi=100)
+        self.fig = Figure(figsize=(6, 3.4), dpi=100, layout="constrained")
         self.ax = self.fig.add_subplot(111)
         self.canvas = FigureCanvasTkAgg(self.fig, master=tab_res)
         self.canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
 
-        cols = ("algo", "value", "weight", "count", "time", "ok")
-        self.res_tree = ttk.Treeview(tab_res, columns=cols, show="headings", height=3)
-        for col, head, width in (("algo", "Thuật toán", 110), ("value", "Tổng giá trị", 110),
-                                 ("weight", "Tổng trọng lượng", 130), ("count", "Số vật chọn", 100),
-                                 ("time", "Thời gian (s)", 110), ("ok", "Khả thi", 80)):
+        cols = ("algo", "value", "weight", "count", "time", "gap", "ok")
+        self.res_tree = ttk.Treeview(tab_res, columns=cols, show="headings", height=4)
+        for col, head, width in (("algo", "Thuật toán", 110), ("value", "Tổng giá trị", 100),
+                                 ("weight", "Tổng trọng lượng", 120), ("count", "Số vật chọn", 90),
+                                 ("time", "Thời gian (s)", 100), ("gap", "Gap so với DP (%)", 120),
+                                 ("ok", "Khả thi", 70)):
             self.res_tree.heading(col, text=head)
             self.res_tree.column(col, width=width, anchor="center")
         self.res_tree.grid(row=1, column=0, sticky="ew", pady=(6, 0))
 
-        self.items_text = tk.Text(tab_res, height=4, wrap="word", state="disabled")
+        self.items_text = tk.Text(tab_res, height=5, wrap="word", state="disabled")
         self.items_text.grid(row=2, column=0, sticky="ew", pady=(6, 0))
 
     # ---------------- xử lý dữ liệu ----------------
@@ -318,30 +420,18 @@ class App(tk.Tk):
         set_children_state(self.manual_frame, src == SOURCES[2])
 
     def _apply_data(self):
-        src = self.source_var.get()
+        raw = {
+            "n": self.n_var.get(), "kind": self.kind_var.get(),
+            "ratio": self.ratio_var.get(), "data_seed": self.dseed_var.get(),
+            "values": self.vals_var.get(), "weights": self.wts_var.get(),
+            "capacity": self.cap_var.get(),
+        }
         try:
-            if src == SOURCES[0]:
-                values, weights, capacity = example_5()
-            elif src == SOURCES[1]:
-                n = to_int(self.n_var.get(), "Số vật n")
-                if not 1 <= n <= 5000:
-                    raise ValueError("Số vật n phải nằm trong khoảng 1 đến 5000.")
-                seed = to_int(self.dseed_var.get(), "Seed dữ liệu")
-                ratio = int(self.ratio_var.get().rstrip("%")) / 100
-                values, weights, capacity = generate_data(n, self.kind_var.get(), ratio, seed)
-            else:
-                values = parse_int_list(self.vals_var.get(), "Giá trị v")
-                weights = parse_int_list(self.wts_var.get(), "Trọng lượng w")
-                capacity = to_int(self.cap_var.get(), "Sức chứa W")
-                if len(values) != len(weights):
-                    raise ValueError("Số lượng giá trị và số lượng trọng lượng phải bằng nhau.")
-                if min(values) <= 0 or min(weights) <= 0 or capacity <= 0:
-                    raise ValueError("Giá trị, trọng lượng và sức chứa phải là số nguyên dương.")
+            data = build_data(self.source_var.get(), raw)
         except ValueError as err:
             messagebox.showerror("Dữ liệu không hợp lệ", str(err))
             return
-
-        self.values, self.weights, self.capacity = values, weights, capacity
+        self.values, self.weights, self.capacity = data
         self._refresh_data_view()
         self.notebook.select(0)
 
@@ -352,35 +442,15 @@ class App(tk.Tk):
         self.info_var.set(f"n = {len(self.values)},  W = {self.capacity},  "
                           f"tổng trọng lượng = {sum(self.weights)}")
 
-    # ---------------- đọc tham số ----------------
-    def _read_params(self):
-        seed_text = self.seed_var.get().strip()
-        p = {
-            "pop_size": to_int(self.pop_var.get(), "Kích thước quần thể"),
-            "max_iter": to_int(self.iter_var.get(), "Số vòng lặp"),
-            "seed": to_int(seed_text, "Seed") if seed_text else None,
-            "pc": to_float(self.pc_var.get(), "pc"),
-            "pm": to_float(self.pm_var.get(), "pm"),
-            "b": to_float(self.b_var.get(), "b"),
-        }
-        if p["pop_size"] < 2:
-            raise ValueError("Kích thước quần thể phải từ 2 trở lên.")
-        if p["max_iter"] < 1:
-            raise ValueError("Số vòng lặp phải từ 1 trở lên.")
-        if not 0 <= p["pc"] <= 1:
-            raise ValueError("pc phải nằm trong khoảng [0, 1].")
-        if not 0 <= p["pm"] <= 1:
-            raise ValueError("pm phải nằm trong khoảng [0, 1].")
-        if p["b"] <= 0:
-            raise ValueError("b phải lớn hơn 0.")
-        return p
-
     # ---------------- chạy thuật toán (luồng riêng) ----------------
     def _on_run(self):
         if self.running:
             return
+        raw = {"pop_size": self.pop_var.get(), "max_iter": self.iter_var.get(),
+               "seed": self.seed_var.get(), "pc": self.pc_var.get(),
+               "pm": self.pm_var.get(), "b": self.b_var.get()}
         try:
-            params = self._read_params()
+            params = read_params(raw)
         except ValueError as err:
             messagebox.showerror("Tham số không hợp lệ", str(err))
             return
@@ -388,24 +458,31 @@ class App(tk.Tk):
         choice = self.algo_var.get()
         names = ["GA", "WOA"] if choice == ALGO_CHOICES[2] else [choice]
         data = (list(self.values), list(self.weights), self.capacity)
+        with_ref = self.ref_var.get()
 
-        self.running = True
-        self.run_btn.configure(state="disabled")
-        self.status_var.set("Đang chạy...")
-        threading.Thread(target=self._worker, args=(names, data, params), daemon=True).start()
+        self._set_running(True)
+        threading.Thread(target=self._worker, args=(names, data, params, with_ref),
+                         daemon=True).start()
         self.after(100, self._poll_queue)
 
-    def _worker(self, names, data, params):
-        values, weights, capacity = data
-        results = {}
+    def _set_running(self, running):
+        self.running = running
+        state = "disabled" if running else "normal"
+        self.run_btn.configure(state=state)
+        self.apply_btn.configure(state=state)
+        if running:
+            self.status_var.set("Đang chạy... (có thể mất một lúc với bài toán lớn)")
+            self.progress.start(12)
+        else:
+            self.progress.stop()
+
+    def _worker(self, names, data, params, with_ref):
+        """Chạy ở luồng phụ: tuyệt đối không gọi widget Tkinter ở đây."""
         try:
-            for name in names:
-                start = time.perf_counter()
-                x, value, history = self.algorithms[name](values, weights, capacity, params)
-                results[name] = {"x": x, "value": value, "history": history,
-                                 "time": time.perf_counter() - start}
-            self.result_queue.put(("ok", results))
-        except Exception as err:  # hiển thị lỗi của thuật toán lên giao diện
+            outcome = run_experiment(names, data, params, with_ref)
+            self.result_queue.put(("ok", (*outcome, data)))
+        except Exception as err:  # noqa: BLE001 - báo lỗi của thuật toán lên giao diện
+            traceback.print_exc()  # in chi tiết ra terminal để dễ debug
             self.result_queue.put(("error", f"{type(err).__name__}: {err}"))
 
     def _poll_queue(self):
@@ -415,53 +492,53 @@ class App(tk.Tk):
             self.after(100, self._poll_queue)
             return
 
-        self.running = False
-        self.run_btn.configure(state="normal")
+        self._set_running(False)
         if kind == "error":
             self.status_var.set("Có lỗi khi chạy.")
             messagebox.showerror("Lỗi khi chạy thuật toán", payload)
         else:
             self.status_var.set("Chạy xong.")
-            self._show_results(payload)
+            self._show_results(*payload)
 
     # ---------------- hiển thị kết quả ----------------
-    def _show_results(self, results):
+    def _show_results(self, results, reference, notes, data):
+        values, weights, capacity = data
         self.res_tree.delete(*self.res_tree.get_children())
-        w = np.asarray(self.weights)
-        lines = []
-        for name, res in results.items():
-            x = np.asarray(res["x"]).astype(int)
-            total_w = int(w @ x)
-            feasible = total_w <= self.capacity
-            chosen = [i + 1 for i in np.flatnonzero(x)]
-            self.res_tree.insert("", "end", values=(
-                name, res["value"], total_w, len(chosen), f"{res['time']:.4f}",
-                "Có" if feasible else "KHÔNG"))
-            shown = ", ".join(map(str, chosen[:40]))
-            if len(chosen) > 40:
-                shown += f", ... (tổng cộng {len(chosen)} vật)"
-            lines.append(f"{name}: vật {shown}")
+        for row in build_rows(results, reference, weights, capacity):
+            self.res_tree.insert("", "end", values=row)
 
+        lines = [f"{name}: vật {format_chosen(res['x'])}" for name, res in results.items()]
+        lines += [f"Lưu ý: {note}" for note in notes]
         self.items_text.configure(state="normal")
         self.items_text.delete("1.0", "end")
         self.items_text.insert("1.0", "\n".join(lines))
         self.items_text.configure(state="disabled")
 
-        self._draw_plot(results)
+        self._draw_plot(results, reference)
         self.notebook.select(1)
 
-    def _draw_plot(self, results):
-        self.ax.clear()
-        for name, res in results.items():
-            hist = res["history"]
-            self.ax.plot(range(1, len(hist) + 1), hist, label=name)
-        self.ax.set_title("Đường hội tụ")
-        self.ax.set_xlabel("Vòng lặp")
-        self.ax.set_ylabel("Giá trị tốt nhất")
-        self.ax.grid(True, alpha=0.3)
-        if results:
-            self.ax.legend()
-        self.fig.tight_layout()
+    def _draw_plot(self, results, reference):
+        optimum = reference.get(DP_KEY, {}).get("value")
+        if "GA" in results and "WOA" in results:
+            # visualize.plot_convergence vẽ thẳng vào trục của giao diện
+            plot_convergence(results["GA"]["history"], results["WOA"]["history"],
+                             optimal_value=optimum, ax=self.ax)
+        else:
+            self.ax.clear()
+            for name, color in (("GA", GA_COLOR), ("WOA", WOA_COLOR)):
+                if name in results:
+                    hist = results[name]["history"]
+                    self.ax.plot(range(1, len(hist) + 1), hist, label=name,
+                                 color=color, linewidth=2)
+            if optimum is not None and results:
+                self.ax.axhline(optimum, color="#64748B", linestyle="--",
+                                linewidth=1.5, label="Tối ưu (DP)")
+            self.ax.set_title("Đường hội tụ", fontweight="bold")
+            self.ax.set_xlabel("Vòng lặp")
+            self.ax.set_ylabel("Giá trị tốt nhất")
+            self.ax.grid(alpha=0.25)
+            if results:
+                self.ax.legend()
         self.canvas.draw()
 
 

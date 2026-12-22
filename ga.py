@@ -298,7 +298,6 @@ def run_ga(values, weights, capacity,
 
 
 if __name__ == "__main__":
-    # Tự kiểm tra GA. Chạy: python ga.py
     from itertools import product
 
     from knapsack import is_feasible, total_value, total_weight
